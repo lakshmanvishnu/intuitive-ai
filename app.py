@@ -5,12 +5,11 @@ import os
 import base64
 from collections import defaultdict
 from datetime import datetime
-from pathlib import Path
+
+import psycopg2
+import psycopg2.extras
 
 st.set_page_config(page_title="Intuitive AI", layout="wide", page_icon="🧠")
-
-PROFILES_DIR = Path(os.getenv("PROFILES_DIR", "profiles"))
-PROFILES_DIR.mkdir(parents=True, exist_ok=True)
 
 
 # ── OpenAI client ──────────────────────────────────────────────────────────────
@@ -25,24 +24,65 @@ def get_client():
     return openai.OpenAI(api_key=api_key)
 
 
+# ── Database ───────────────────────────────────────────────────────────────────
+
+def _db_conn():
+    url = os.getenv("DATABASE_URL")
+    if not url:
+        try:
+            url = st.secrets["DATABASE_URL"]
+        except Exception:
+            pass
+    if not url:
+        st.error("DATABASE_URL is not set. Add it as an environment variable or in .streamlit/secrets.toml.")
+        st.stop()
+    return psycopg2.connect(url)
+
+
+@st.cache_resource
+def _init_db():
+    conn = _db_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS profiles (
+                    name TEXT PRIMARY KEY,
+                    data JSONB NOT NULL,
+                    last_updated TIMESTAMPTZ DEFAULT NOW()
+                )
+            """)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+_init_db()
+
+
 # ── Profile I/O ────────────────────────────────────────────────────────────────
 
-def _profile_path(name: str) -> Path:
-    return PROFILES_DIR / f"{name.lower().strip()}.json"
+def _migrate(profile: dict) -> dict:
+    """Apply backward-compat fixes to a loaded profile."""
+    if profile.get("observations") and isinstance(profile["observations"][0], str):
+        profile["observations"] = [
+            {"text": o, "weight": 5, "source": ""} for o in profile["observations"]
+        ]
+    profile.setdefault("upload_history", [])
+    return profile
 
 
 def load_profile(name: str) -> dict:
-    path = _profile_path(name)
-    if path.exists():
-        profile = json.loads(path.read_text())
-        # Backward compat: convert plain string observations to weighted dicts
-        if profile.get("observations") and isinstance(profile["observations"][0], str):
-            profile["observations"] = [
-                {"text": o, "weight": 5, "source": ""} for o in profile["observations"]
-            ]
-        if "upload_history" not in profile:
-            profile["upload_history"] = []
-        return profile
+    conn = _db_conn()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT data FROM profiles WHERE name = %s", (name.lower().strip(),))
+            row = cur.fetchone()
+    finally:
+        conn.close()
+
+    if row:
+        return _migrate(row["data"])
+
     return {
         "name": name.strip(),
         "observations": [],
@@ -57,7 +97,22 @@ def load_profile(name: str) -> dict:
 
 def save_profile(profile: dict):
     profile["last_updated"] = datetime.now().isoformat()
-    _profile_path(profile["name"]).write_text(json.dumps(profile, indent=2))
+    conn = _db_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO profiles (name, data, last_updated)
+                VALUES (%s, %s, NOW())
+                ON CONFLICT (name) DO UPDATE
+                    SET data = EXCLUDED.data,
+                        last_updated = NOW()
+                """,
+                (profile["name"].lower().strip(), psycopg2.extras.Json(profile)),
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 # ── AI calls ───────────────────────────────────────────────────────────────────
