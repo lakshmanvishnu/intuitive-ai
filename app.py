@@ -321,9 +321,10 @@ happens to know them well. Act accordingly."""
         system = "You are a helpful assistant. Answer the user's questions directly and helpfully."
 
     messages = [{"role": "system", "content": system}]
-    for h in history[-8:]:
-        messages.append({"role": "user", "content": h["query"]})
-        messages.append({"role": "assistant", "content": h["response"]})
+    if mode != "standard":
+        for h in history[-8:]:
+            messages.append({"role": "user", "content": h["query"]})
+            messages.append({"role": "assistant", "content": h["response"]})
     messages.append({"role": "user", "content": query})
 
     resp = client.chat.completions.create(
